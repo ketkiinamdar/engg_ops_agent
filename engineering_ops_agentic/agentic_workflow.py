@@ -10,10 +10,25 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypedDict, Any
+import inspect
 from uuid import uuid4
 
 from dotenv import load_dotenv
 from security.controls import redact
+from security.azure_credentials import (
+    initialize_managed_identity,
+    get_managed_identity_credential,
+)
+
+try:
+    from langsmith import traceable
+except ImportError:
+    # Execution remains possible without LangSmith, but tracing will be unavailable.
+    def traceable(*args, **kwargs):
+        def decorate(fn):
+            return fn
+        return decorate
+
 
 load_dotenv()
 log = logging.getLogger("engineering_ops.agentic")
@@ -57,6 +72,30 @@ class OpsState(TypedDict, total=False):
     final_report: str
     errors: list[str]
     correlations: dict[str, Any]
+
+
+
+def _inject_managed_identity_if_supported(fn, kwargs: dict) -> dict:
+    """Pass the shared VM credential only to collectors that accept it."""
+    try:
+        sig = inspect.signature(fn)
+        accepts_kwargs = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        )
+        if "credential" in sig.parameters or accepts_kwargs:
+            kwargs["credential"] = get_managed_identity_credential()
+    except (TypeError, ValueError):
+        # Do not guess for callables without an inspectable signature.
+        pass
+    return kwargs
+
+
+@traceable(name="Azure Managed Identity Authentication", run_type="chain")
+def _trace_managed_identity_authentication() -> dict:
+    # Only safe metadata is returned to LangSmith; never return credential/token.
+    _, metadata = initialize_managed_identity()
+    return metadata
 
 
 def _model():
@@ -123,17 +162,29 @@ def _invoke_collector(name: str, state: OpsState) -> dict:
     if name.startswith("finops_") and not subscription:
         raise RuntimeError("AZURE_SUBSCRIPTION_ID is not configured")
     if name == "appinsights":
-        return fn(lookback_hours=hours, app_role_name=os.getenv("APPINSIGHTS_ROLE_NAME") or service)
+        kwargs = {"lookback_hours": hours, "app_role_name": os.getenv("APPINSIGHTS_ROLE_NAME") or service}
+        if not mock:
+            kwargs = _inject_managed_identity_if_supported(fn, kwargs)
+        return fn(**kwargs)
     if name in {"exceptions", "failed_requests", "failed_dependencies", "azure_activity", "builds"}:
-        return fn(lookback_hours=hours)
+        kwargs = {"lookback_hours": hours}
+        if not mock and name != "builds":
+            kwargs = _inject_managed_identity_if_supported(fn, kwargs)
+        return fn(**kwargs)
     if name == "servicenow_incidents":
         return {"records": fn(days=90, limit=100)}
     if name.startswith("sonar_"):
         return fn(project)
     if name == "finops_cost":
-        return fn(subscription, lookback_days=30)
+        kwargs = {"lookback_days": 30}
+        if not mock:
+            kwargs = _inject_managed_identity_if_supported(fn, kwargs)
+        return fn(subscription, **kwargs)
     if name == "finops_budgets":
-        return fn(subscription)
+        kwargs = {}
+        if not mock:
+            kwargs = _inject_managed_identity_if_supported(fn, kwargs)
+        return fn(subscription, **kwargs)
     raise ValueError("Unknown collector")
 
 
@@ -317,6 +368,16 @@ Specialist reports: {json.dumps(state.get('specialist_reports', {}))}
     return graph.compile()
 
 
+@traceable(
+    name="Engineering Operations Investigation",
+    run_type="chain",
+    metadata={
+        "agent_name": "Engineering Operations Agent",
+        "agent_version": "agent_v3",
+        "execution_mode": "manual_or_service",
+        "access_mode": "read_only",
+    },
+)
 def run_agentic_review(service: str, environment: str, lookback_hours: int = 24,
                        max_rounds: int = 3) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", service or ""):
@@ -331,6 +392,21 @@ def run_agentic_review(service: str, environment: str, lookback_hours: int = 24,
 
     investigation_id = str(uuid4())
     started = datetime.now(timezone.utc).isoformat()
+
+    # Live runs fail closed if the VM cannot obtain an Azure Managed Identity token.
+    auth_metadata = {
+        "authentication_method": "not_required",
+        "authentication_status": "skipped_mock_mode",
+    }
+    if os.getenv("DATA_MODE", "live").lower() != "mock":
+        auth_metadata = _trace_managed_identity_authentication()
+        log.info(
+            "Agent authentication status=%s method=%s identity_type=%s",
+            auth_metadata.get("authentication_status"),
+            auth_metadata.get("authentication_method"),
+            auth_metadata.get("identity_type"),
+        )
+
     app = build_graph()
     result = app.invoke({
         "investigation_id": investigation_id, "service": service,
@@ -347,6 +423,7 @@ def run_agentic_review(service: str, environment: str, lookback_hours: int = 24,
               f"- Completed UTC: `{datetime.now(timezone.utc).isoformat()}`\n"
               f"- Data mode: `{os.getenv('DATA_MODE', 'live')}`\n- Execution: read-only\n\n")
     trace = "## Agent execution trace\n\n" + json.dumps({
+        "authentication": auth_metadata,
         "planning_rounds": result.get("plan_history", []),
         "executed_tools": result.get("executed_tools", []),
         "source_status": _source_status(result.get("evidence", {})),
@@ -372,4 +449,5 @@ def run_agentic_review(service: str, environment: str, lookback_hours: int = 24,
     path = out / f"{investigation_id}.md"
     path.write_text(report_text, encoding="utf-8")
     return {"investigation_id": investigation_id, "report_path": str(path),
-            "report": report_text, "execution_trace": result.get("plan_history", [])}
+            "report": report_text, "execution_trace": result.get("plan_history", []),
+            "authentication": auth_metadata}
